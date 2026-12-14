@@ -994,6 +994,8 @@ class DFlashModel(Qwen3Model):
             if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            if "final_postnorm" in self.hparams.get("target_feature_sources", []):
+                extract_layer_ids = [*extract_layer_ids, self.hparams["num_target_layers"]]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)

@@ -230,6 +230,9 @@ void llama_model_qwen35::graph_base::build_output(ggml_tensor * cur, ggml_tensor
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
+    if (wants_final_norm()) {
+        res->t_layer_inp[n_layer] = cur;
+    }
 
     if (crop_after_nextn(inp_out_ids)) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
