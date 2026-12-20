@@ -1,7 +1,7 @@
 # VaultBox branch
 
 This branch is llama.cpp with support for the SenseNova Loop architecture, used by the
-[Arca](https://huggingface.co/VaultBox/Arca-9B-GGUF) models from [VaultBox](https://vaultbox.ai).
+[Arca](https://huggingface.co/VaultBox/Arca-GGUF) models from [VaultBox](https://vaultbox.ai).
 
 It is upstream llama.cpp plus:
 
@@ -31,7 +31,7 @@ cmake --build build --config Release -j
 ## Run Arca
 
 ```bash
-llama-server -m Arca-9B-Q4.gguf --mmproj mmproj-Arca-9B-Q5_K.gguf -ngl 99 -c 98304 -fa on \
+llama-server -m Arca.gguf --mmproj mmproj-Arca.gguf -ngl 99 -c 98304 -fa on \
   -ctk q4_0 -ctv q4_0 --jinja --spec-type draft-mtp --spec-draft-n-max 2
 ```
 
