@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
