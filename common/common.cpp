@@ -1916,6 +1916,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    // no context if this fails, otherwise the callers would run without the control vector
+    if (!params.control_vectors.empty() &&
+            !common_set_control_vectors(lctx, params.control_vectors, params.control_vector_layer_start, params.control_vector_layer_end)) {
+        pimpl->context.reset();
+        return;
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1978,27 +1985,6 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     if (params.ctx_shift && !llama_memory_can_shift(llama_get_memory(lctx))) {
         COM_WRN("%s", "KV cache shifting is not supported for this context, disabling KV cache shifting\n");
         params.ctx_shift = false;
-    }
-
-    if (!params.control_vectors.empty()) {
-        if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
-        if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
-
-        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
-        if (cvec.n_embd == -1) {
-            return res;
-        }
-
-        int err = llama_set_adapter_cvec(
-                lctx,
-                cvec.data.data(),
-                cvec.data.size(),
-                cvec.n_embd,
-                params.control_vector_layer_start,
-                params.control_vector_layer_end);
-        if (err) {
-            return res;
-        }
     }
 
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
@@ -2646,6 +2632,153 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
     }
 
     return result;
+}
+
+enum common_control_vector_mode {
+    COMMON_CONTROL_VECTOR_MODE_ADD,
+    COMMON_CONTROL_VECTOR_MODE_PROJECT,
+    COMMON_CONTROL_VECTOR_MODE_INVALID,
+};
+
+static common_control_vector_mode common_control_vector_get_mode(const std::string & fname) {
+    gguf_context_ptr ctx_gguf { gguf_init_from_file(fname.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ nullptr }) };
+    if (!ctx_gguf) {
+        COM_ERR("failed to load control vector file from %s\n", fname.c_str());
+        return COMMON_CONTROL_VECTOR_MODE_INVALID;
+    }
+    const int64_t id = gguf_find_key(ctx_gguf.get(), "controlvector.mode");
+    if (id < 0) {
+        return COMMON_CONTROL_VECTOR_MODE_ADD;
+    }
+    const std::string mode = gguf_get_kv_type(ctx_gguf.get(), id) == GGUF_TYPE_STRING ? gguf_get_val_str(ctx_gguf.get(), id) : "";
+    if (mode == "add") {
+        return COMMON_CONTROL_VECTOR_MODE_ADD;
+    }
+    if (mode == "project") {
+        return COMMON_CONTROL_VECTOR_MODE_PROJECT;
+    }
+    COM_ERR("unknown control vector mode '%s' in %s\n", mode.c_str(), fname.c_str());
+    return COMMON_CONTROL_VECTOR_MODE_INVALID;
+}
+
+static bool common_control_vector_load_projection(
+        const common_control_vector_load_info & info, int32_t il_start, int32_t il_end,
+        std::vector<llama_cvec_projection> & projs, bool & one_sided) {
+    const char * fname = info.fname.c_str();
+
+    ggml_context * ctx_data = nullptr;
+    gguf_context_ptr ctx_gguf { gguf_init_from_file(fname, { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_data }) };
+    ggml_context_ptr ctx { ctx_data };
+    if (!ctx_gguf || !ctx) {
+        COM_ERR("failed to load control vector file from %s\n", fname);
+        return false;
+    }
+
+    float strength = info.strength;
+    one_sided = false;
+    for (int64_t i = 0; i < gguf_get_n_kv(ctx_gguf.get()); i++) {
+        const std::string key  = gguf_get_key(ctx_gguf.get(), i);
+        const gguf_type   type = gguf_get_kv_type(ctx_gguf.get(), i);
+        if (key == "controlvector.one_sided" && type == GGUF_TYPE_BOOL) {
+            one_sided = gguf_get_val_bool(ctx_gguf.get(), i);
+        } else if (key == "controlvector.strength" && type == GGUF_TYPE_FLOAT32) {
+            strength *= gguf_get_val_f32(ctx_gguf.get(), i);
+        } else if (key == "controlvector.one_sided" || key == "controlvector.strength") {
+            COM_ERR("invalid type of %s in %s\n", key.c_str(), fname);
+            return false;
+        }
+    }
+    // a negative strength would flip the direction and with it the meaning of the level
+    if (!(strength > 0.0f)) {
+        COM_ERR("the strength of a projection must be positive: %s\n", fname);
+        return false;
+    }
+
+    static const struct { const char * dirs; const char * levels; llama_cvec_place place; } places[] = {
+        { "direction", "level",          LLAMA_CVEC_PLACE_LAYER_OUT },
+        { "attn_out",  "attn_out_level", LLAMA_CVEC_PLACE_ATTN_OUT  },
+        { "ffn_out",   "ffn_out_level",  LLAMA_CVEC_PLACE_FFN_OUT   },
+    };
+
+    projs.clear();
+    int64_t n_used = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+        // the context also holds one tensor with the data of all the others
+        if (gguf_find_tensor(ctx_gguf.get(), t->name) < 0) {
+            continue;
+        }
+        const std::string name = t->name;
+        const size_t      dot  = name.find('.');
+        for (const auto & place : places) {
+            if (dot == std::string::npos || name.substr(0, dot) != place.dirs) {
+                continue;
+            }
+            const std::string idx = name.substr(dot + 1);
+            if (idx.empty() || idx.size() > 6 || idx.find_first_not_of("0123456789") != std::string::npos || t->type != GGML_TYPE_F32 || ggml_n_dims(t) > 2) {
+                break;
+            }
+            llama_cvec_projection proj = { place.place, std::stoi(idx), {}, {} };
+            const float * data = (const float *) t->data;
+            proj.dirs.assign(data, data + ggml_nelements(t));
+            for (float & v : proj.dirs) {
+                v *= strength;
+            }
+            n_used++;
+            if (const ggml_tensor * l = ggml_get_tensor(ctx.get(), (std::string(place.levels) + "." + idx).c_str())) {
+                if (l->type != GGML_TYPE_F32) {
+                    COM_ERR("invalid (non-F32) tensor %s in %s\n", l->name, fname);
+                    return false;
+                }
+                const float * levels = (const float *) l->data;
+                proj.levels.assign(levels, levels + ggml_nelements(l));
+                n_used++;
+            }
+            if ((il_start <= 0 || proj.il >= il_start) && (il_end <= 0 || proj.il <= il_end)) {
+                projs.push_back(std::move(proj));
+            }
+        }
+    }
+    // e.g. a level without its direction, or a misspelled name
+    if (n_used != gguf_get_n_tensors(ctx_gguf.get())) {
+        COM_ERR("%s has tensors that are not part of a projection\n", fname);
+        return false;
+    }
+    if (projs.empty()) {
+        COM_ERR("no direction tensors for the selected layers in %s\n", fname);
+        return false;
+    }
+
+    COM_INF("control vector projection: %zu sets of directions, strength = %.3f, one-sided = %s\n", projs.size(), strength, one_sided ? "yes" : "no");
+    return true;
+}
+
+bool common_set_control_vectors(llama_context * ctx, const std::vector<common_control_vector_load_info> & load_infos, int32_t il_start, int32_t il_end) {
+    const llama_model * model = llama_get_model(ctx);
+
+    for (const auto & info : load_infos) {
+        const auto mode = common_control_vector_get_mode(info.fname);
+        if (mode == COMMON_CONTROL_VECTOR_MODE_INVALID) {
+            return false;
+        }
+        if (mode == COMMON_CONTROL_VECTOR_MODE_PROJECT) {
+            if (load_infos.size() > 1) {
+                COM_ERR("%s", "a control vector in projection mode cannot be combined with others\n");
+                return false;
+            }
+            std::vector<llama_cvec_projection> projs;
+            bool one_sided = false;
+            return common_control_vector_load_projection(info, il_start, il_end, projs, one_sided) &&
+                llama_set_adapter_cvec_projection(ctx, projs, one_sided);
+        }
+    }
+
+    const auto cvec = common_control_vector_load(load_infos, llama_model_n_layer(model));
+    if (cvec.n_embd == -1) {
+        return false;
+    }
+
+    return llama_set_adapter_cvec(ctx, cvec.data.data(), cvec.data.size(), cvec.n_embd,
+            il_start <= 0 ? 1 : il_start, il_end <= 0 ? llama_model_n_layer(model) : il_end) == 0;
 }
 
 ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride) {

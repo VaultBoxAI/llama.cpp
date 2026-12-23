@@ -1862,20 +1862,20 @@ static void test_server_slot_sched_paused(testing & t) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
 
     t.test("idle slot", [&](testing & t) {
-        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request takes the idle slot", 0, sched.select(slots, task, {}, true, nullptr).id_slot);
     });
 
     // a new request would take the cells that the paused request needs to resume
     t.test("paused request", [&](testing & t) {
         slots[2].is_paused = true;
-        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request waits", -1, sched.select(slots, task, {}, true, nullptr).id_slot);
 
         task.id_slot = 0;
-        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("a new request for a given slot waits", -1, sched.select(slots, task, {}, true, nullptr).id_slot);
         task.id_slot = -1;
 
         slots[2].is_paused = false;
-        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, nullptr).id_slot);
+        t.assert_equal("the request resumed, a new request takes the idle slot", 0, sched.select(slots, task, {}, true, nullptr).id_slot);
     });
 }
 

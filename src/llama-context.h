@@ -154,6 +154,9 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    bool set_adapter_cvec_projection(const std::vector<llama_cvec_projection> & projs, bool one_sided);
+    void set_adapter_cvec_enabled(bool enabled);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation

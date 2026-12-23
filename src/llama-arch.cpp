@@ -1601,6 +1601,11 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
 }
 
 // these models pick weights, routing or input meaning per ubatch based on token vs embd input
+// the graph calls llama_adapter_cvec::project() on the attention and feed-forward outputs
+bool llm_arch_supports_cvec_blocks(const llm_arch & arch) {
+    return arch == LLM_ARCH_QWEN4EXP;
+}
+
 bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_COGVLM:

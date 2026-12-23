@@ -412,8 +412,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool cvec_new) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, cvec_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -432,6 +432,7 @@ struct server_slot {
     }
 
     std::vector<common_adapter_lora_info> lora;
+    bool cvec = true; // the control vector is on
     int32_t alora_invocation_start = -1;
 
     // sampling
@@ -609,7 +610,8 @@ struct server_slot {
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && are_lora_equal(lora, other_slot.lora)
+            && cvec == other_slot.cvec;
     }
 
     // returns -1 if the generation is limitless
@@ -1028,6 +1030,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
 
                     return common_speculative_process(data->spec, batch) ? 0 : 1;
                 };
+
+                // this decode runs before the batch of the slot is set up, so the last request's setting is still active
+                llama_set_adapter_cvec_enabled(slot.ctx_tgt, slot.cvec);
 
                 llama_pos new_n_past; // unused for now
                 res = mtmd_helper_decode_image_chunk(
@@ -2035,14 +2040,15 @@ private:
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
-                && are_lora_equal(other.lora, task_loras);
+                && are_lora_equal(other.lora, task_loras)
+                && other.cvec == get_task_cvec(task);
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        const int32_t n_have = are_lora_equal(slot.lora, task_loras) && slot.cvec == get_task_cvec(task) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2065,7 +2071,7 @@ private:
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora) && donor.cvec == slot.cvec
                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
@@ -2129,7 +2135,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, get_task_cvec(task))) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2139,7 +2145,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, get_task_cvec(task))) {
                     slot.prompt_clear();
                 }
             }
@@ -2200,8 +2206,20 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // the switch only counts if there is a control vector, otherwise it would only lose cached prompts
+    bool get_task_cvec(const server_task & task) const {
+        return params_base.control_vectors.empty() || task.params.control_vector;
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
+
+        slot.cvec = get_task_cvec(task);
+        if (slot.prompt.cvec != slot.cvec) {
+            SLT_TRC(slot, "clearing cache, the control vector is now %s\n", slot.cvec ? "on" : "off");
+            slot.prompt.clear();
+        }
+        slot.prompt.cvec = slot.cvec;
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
         if (!are_lora_equal(task_loras, slot.prompt.lora)) {
@@ -3306,7 +3324,7 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), get_task_cvec(task), prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3915,6 +3933,7 @@ private:
             // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
             // apply lora, only need to do it once per batch
             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            llama_set_adapter_cvec_enabled(ctx_tgt, slot_batched->cvec);
 
             // if the lora is temporarily disabled for an alora, re-enable it
             // for next time

@@ -99,6 +99,8 @@ struct task_params {
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
+    bool control_vector = true; // use the control vector loaded with --control-vector
+
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 

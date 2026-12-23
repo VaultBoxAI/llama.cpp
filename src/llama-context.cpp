@@ -2159,6 +2159,29 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::set_adapter_cvec_projection(const std::vector<llama_cvec_projection> & projs, bool one_sided) {
+    // the last graph can still read the old directions
+    synchronize();
+
+    const bool res = cvec->apply_projection(model, projs, one_sided);
+
+    sched_need_reserve = true;
+
+    return res;
+}
+
+void llama_context::set_adapter_cvec_enabled(bool enabled) {
+    if (cvec->enabled == enabled) {
+        return;
+    }
+    cvec->enabled = enabled;
+
+    // the topology changes, so the previous graphs cannot be reused
+    if (cvec->has_any()) {
+        sched_need_reserve = true;
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -5374,6 +5397,14 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+bool llama_set_adapter_cvec_projection(llama_context * ctx, const std::vector<llama_cvec_projection> & projs, bool one_sided) {
+    return ctx->set_adapter_cvec_projection(projs, one_sided);
+}
+
+void llama_set_adapter_cvec_enabled(llama_context * ctx, bool enabled) {
+    ctx->set_adapter_cvec_enabled(enabled);
 }
 
 //

@@ -48,6 +48,35 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+//
+// control vectors: projection mode
+//
+
+enum llama_cvec_place {
+    LLAMA_CVEC_PLACE_LAYER_OUT, // where llama_set_adapter_cvec() adds its vector
+    LLAMA_CVEC_PLACE_ATTN_OUT,  // the attention output, before it is added to the residual stream
+    LLAMA_CVEC_PLACE_FFN_OUT,   // the feed-forward output, before it is added to the residual stream
+    LLAMA_CVEC_PLACE_COUNT,
+};
+
+struct llama_cvec_projection {
+    llama_cvec_place place;
+    int32_t          il; // layer index from 0, as in llama_set_adapter_cvec(), where the data starts at layer 1
+
+    std::vector<float> dirs;   // K x n_embd: strength times unit vector
+    std::vector<float> levels; // K: component along the unit vector that is left in place, empty = 0
+};
+
+// Remove directions from the hidden states instead of adding a vector:
+//   h -= sum_k s_k (h.u_k - level_k) u_k
+// one_sided: only where h.u_k is above level_k. An empty list removes the projections.
+// Returns false if they do not fit the model, or if the architecture cannot apply them at that place.
+LLAMA_API bool llama_set_adapter_cvec_projection(struct llama_context * ctx, const std::vector<llama_cvec_projection> & projs, bool one_sided);
+
+// Switch the loaded control vector (either mode) off and on again without loading it again. The states in the memory were
+// computed with the old setting: the caller decides if they can still be used.
+LLAMA_API void llama_set_adapter_cvec_enabled(struct llama_context * ctx, bool enabled);
+
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);

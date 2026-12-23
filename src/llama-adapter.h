@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "ggml-cpp.h"
+#include "llama-ext.h"
 
 #include <string>
 #include <unordered_map>
@@ -27,8 +28,33 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    // projection mode: remove directions instead of adding a vector, see llama_set_adapter_cvec_projection()
+    bool apply_projection(const llama_model & model, const std::vector<llama_cvec_projection> & projs, bool one_sided);
+
+    // cur: the output of a layer or of one of its blocks
+    ggml_tensor * project(ggml_context * ctx, ggml_tensor * cur, int il, llama_cvec_place place) const;
+
+    bool has_any() const;
+
+    // false: keep everything loaded but build the graphs without it
+    bool enabled = true;
+
 private:
     bool init(const llama_model & model);
+
+    // K directions u_k with strengths s_k, for h -= sum_k s_k (h.u_k - level_k) u_k
+    struct projection {
+        ggml_tensor * w     = nullptr; // [n_embd, K] sqrt(s_k) u_k
+        ggml_tensor * w_t   = nullptr; // [K, n_embd] w transposed
+        ggml_tensor * level = nullptr; // [K] sqrt(s_k) level_k, nullptr if all are 0
+    };
+
+    std::vector<projection> projections[LLAMA_CVEC_PLACE_COUNT]; // per layer, empty if not used
+
+    bool one_sided = false;
+
+    std::vector<ggml_context_ptr>        ctxs_proj;
+    std::vector<ggml_backend_buffer_ptr> bufs_proj;
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;

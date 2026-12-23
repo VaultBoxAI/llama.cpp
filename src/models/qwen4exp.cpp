@@ -582,6 +582,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
+        cur = cvec->project(ctx0, cur, il, LLAMA_CVEC_PLACE_ATTN_OUT);
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
@@ -606,6 +607,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
+        cur = cvec->project(ctx0, cur, il, LLAMA_CVEC_PLACE_FFN_OUT);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 

@@ -1320,6 +1320,11 @@ struct common_control_vector_load_info {
 // On error, returns {-1, empty}
 common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer);
 
+// Load the control vector files and set them on the context. A file with controlvector.mode = "project" removes its
+// directions instead of adding them (see tools/cvector-generator/README.md), it cannot be combined with other files.
+// il_start, il_end: layer range (both inclusive), <= 0 for all the layers
+bool common_set_control_vectors(llama_context * ctx, const std::vector<common_control_vector_load_info> & load_infos, int32_t il_start, int32_t il_end);
+
 //
 // Split utils
 //

@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -22,12 +23,130 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 }
 
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+    if (!enabled) {
+        return cur;
+    }
+
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
         cur = ggml_add(ctx, cur, layer_dir);
     }
 
-    return cur;
+    return project(ctx, cur, il, LLAMA_CVEC_PLACE_LAYER_OUT);
+}
+
+ggml_tensor * llama_adapter_cvec::project(ggml_context * ctx, ggml_tensor * cur, int il, llama_cvec_place place) const {
+    const auto & layers = projections[place];
+    if (!enabled || il < 0 || (size_t) il >= layers.size() || layers[il].w == nullptr) {
+        return cur;
+    }
+    const auto & p = layers[il];
+
+    // all the directions read the same input
+    ggml_tensor * dot = ggml_mul_mat(ctx, p.w, cur); // [K, ...]
+    if (p.level) {
+        dot = ggml_sub(ctx, dot, p.level);
+    }
+    if (one_sided) {
+        dot = ggml_relu(ctx, dot);
+    }
+
+    return ggml_sub(ctx, cur, ggml_mul_mat(ctx, p.w_t, dot));
+}
+
+bool llama_adapter_cvec::has_any() const {
+    return layer_start >= 0 || !bufs_proj.empty();
+}
+
+bool llama_adapter_cvec::apply_projection(const llama_model & model, const std::vector<llama_cvec_projection> & projs, bool one_sided) {
+    const int64_t n_embd  = model.hparams.n_embd;
+    const int32_t n_layer = model.hparams.n_layer();
+
+    for (auto & layers : projections) {
+        layers.clear();
+    }
+    bufs_proj.clear();
+    ctxs_proj.clear();
+
+    this->one_sided = one_sided;
+
+    for (const auto & src : projs) {
+        const int64_t n_dirs = src.dirs.size() / n_embd;
+        if (src.il < 0 || src.il >= n_layer) {
+            LLAMA_LOG_ERROR("%s: layer %d is not in the model (%d layers)\n", __func__, src.il, n_layer);
+            return false;
+        }
+        if (n_dirs == 0 || src.dirs.size() != (size_t) (n_dirs*n_embd) || (!src.levels.empty() && src.levels.size() != (size_t) n_dirs)) {
+            LLAMA_LOG_ERROR("%s: the directions of layer %d do not match the model (n_embd = %d)\n", __func__, src.il, (int) n_embd);
+            return false;
+        }
+        // a model without the hook would silently ignore the directions
+        if (src.place != LLAMA_CVEC_PLACE_LAYER_OUT && !llm_arch_supports_cvec_blocks(model.arch)) {
+            LLAMA_LOG_ERROR("%s: this model architecture has no control vector on the attention or feed-forward output\n", __func__);
+            return false;
+        }
+
+        auto & layers = projections[src.place];
+        layers.resize(n_layer);
+        auto & dst = layers[src.il];
+        if (dst.w) {
+            LLAMA_LOG_ERROR("%s: layer %d has two sets of directions for the same place\n", __func__, src.il);
+            return false;
+        }
+
+        // the length of a direction is its strength s, half of it (sqrt(s)) goes into each of the two products
+        std::vector<float> w(src.dirs.size());
+        std::vector<float> w_t(src.dirs.size());
+        std::vector<float> level(n_dirs, 0.0f);
+        for (int64_t k = 0; k < n_dirs; k++) {
+            double sum = 0.0;
+            for (int64_t i = 0; i < n_embd; i++) {
+                const double v = src.dirs[k*n_embd + i];
+                sum += v*v;
+            }
+            const double sqrt_s = std::sqrt(std::sqrt(sum));
+            for (int64_t i = 0; i < n_embd; i++) {
+                const float v = sqrt_s > 0.0 ? (float) (src.dirs[k*n_embd + i]/sqrt_s) : 0.0f;
+                w  [k*n_embd + i] = v;
+                w_t[i*n_dirs + k] = v;
+            }
+            if (!src.levels.empty()) {
+                level[k] = (float) (sqrt_s*src.levels[k]);
+            }
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ 3*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) {
+            return false;
+        }
+        ctxs_proj.emplace_back(ctx);
+
+        dst.w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_dirs);
+        dst.w_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_dirs, n_embd);
+        if (!src.levels.empty()) {
+            dst.level = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dirs);
+        }
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, model.select_buft(src.il));
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for control vector\n", __func__);
+            return false;
+        }
+        bufs_proj.emplace_back(buf);
+
+        ggml_backend_tensor_set(dst.w,   w.data(),   0, ggml_nbytes(dst.w));
+        ggml_backend_tensor_set(dst.w_t, w_t.data(), 0, ggml_nbytes(dst.w_t));
+        if (dst.level) {
+            ggml_backend_tensor_set(dst.level, level.data(), 0, ggml_nbytes(dst.level));
+        }
+    }
+
+    return true;
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
