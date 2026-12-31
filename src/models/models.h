@@ -3132,6 +3132,8 @@ struct llama_model_qwen35 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+class llm_graph_input_mhc_comb;
+
 struct llama_model_sensenova_loop : public llama_model_qwen35 {
     llama_model_sensenova_loop(const llama_model_params & params) : llama_model_qwen35(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -3158,7 +3160,9 @@ struct llama_model_sensenova_loop : public llama_model_qwen35 {
         };
 
         routing build_route(ggml_tensor * residual, ggml_tensor * weight, ggml_tensor * bias, int il);
-        ggml_tensor * build_merge(ggml_tensor * residual, ggml_tensor * branch, const routing & route);
+        ggml_tensor * build_merge(ggml_tensor * residual, ggml_tensor * branch, const routing & route, int il);
+
+        llm_graph_input_mhc_comb * inp_comb = nullptr; // set when the Sinkhorn step runs as one op
     };
 
     struct graph_mtp : public llm_graph_context {
